@@ -104,9 +104,6 @@ Mobilna aplikacija ima samostojen repozitorij, vendar uporablja obstoječi zaled
 - [OpenAPI specifikacija](docs/openapi.yaml)
 - [Zaslonske slike](docs/img/)
 
-## Izvor projekta
-
-FitGrid Mobile temelji na mobilnem odjemalcu projekta FitGrid, razvitem pri predmetu Informacijski sistemi. Za potrebe predmeta Elektronsko in mobilno poslovanje je mobilna aplikacija prenesena v samostojen repozitorij s pripadajočo funkcionalno in tehnično dokumentacijo.
 
 ## Status projekta
 
