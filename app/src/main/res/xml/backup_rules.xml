@@ -1,0 +1,6 @@
+
+<full-backup-content>
+    <exclude
+        domain="file"
+        path="datastore/fitgrid_session.preferences_pb" />
+</full-backup-content>
