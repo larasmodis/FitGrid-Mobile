@@ -5,7 +5,7 @@
 | **Člani** | Lara Smodiš |
 | **Repozitorij** | https://github.com/larasmodis/FitGrid-Mobile |
 | **Platforma in orodja** | Android, Kotlin, Jetpack Compose, Android Studio |
-| **Različica dokumenta** | 0.5, 27. 12. 2026 |
+| **Različica dokumenta** | 1.0, 27. 12. 2026 |
 
 ---
 
@@ -1845,7 +1845,7 @@ Accept: application/json
       "id": 42,
       "ownerId": 15,
       "title": "Teniško igrišče",
-      "serviceType": "<court>",
+      "serviceType": "court",
       "sport": "Tenis",
       "venueId": 8,
       "venueName": "Športni center",
@@ -1878,7 +1878,7 @@ Content-Type: application/json
 {
   "timeSlotId": 125,
   "participantCount": 2,
-  "paymentMethod": "<invoice>"
+  "paymentMethod": "invoice"
 }
 ```
 
@@ -1890,9 +1890,9 @@ Content-Type: application/json
   "userId": 25,
   "timeSlotId": 125,
   "participantCount": 2,
-  "paymentMethod": "<invoice>",
-  "paymentStatus": "<pending>",
-  "bookingStatus": "<pending-payment>",
+  "paymentMethod": "invoice",
+  "paymentStatus": "pending",
+  "bookingStatus": "pending_payment",
   "bookedAt": "2026-12-27T18:30:00Z",
   "cancelledBy": null,
   "cancellationReason": null,
