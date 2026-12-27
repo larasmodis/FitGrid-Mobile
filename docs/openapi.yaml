@@ -1,0 +1,1340 @@
+openapi: 3.1.0
+info:
+  title: FitGrid REST API
+  version: 0.5.0
+  description: |
+    Osnutek API-pogodbe FitGrid za pregled v PR pred implementacijo (4. teden).
+    Glavni entiteti: SERVICE in BOOKING. BOOKING se navezuje na TIME_SLOT.
+    SERVICE je vezan na VENUE (fizicno igrisce ali dvorana). Termini storitev v istem
+    objektu se casovno ne smejo prekrivati (409 pri ustvarjanju ali spremembi termina).
+    Casi so ISO 8601 (date-time, UTC), denar (pricePerSlot) ima najvec 2 decimalki.
+    En uporabnik ustvari rezervacijo za eno ali vec oseb (participantCount),
+    vendar se timeSlotId po ustvarjanju ne more spremeniti.
+
+    BookingStatus vodi streznik in je odvisen od paymentMethod:
+    - invoice: pending_payment -> confirmed ali cancelled. Ce ni zabelezenega prejema
+      racuna 48 ur od rezervacije, se rezervacija samodejno preklice. Po zabelezenem
+      prejemu racuna je rok za placilo 24 ur.
+    - on_site_cash in on_site_card: rezervacija je takoj confirmed, placilo (paymentStatus)
+      lastnik evidentira na lokaciji. Samodejnega preklica ni.
+    Racun in placilo rocno evidentira LASTNIK storitve. Placila niso integrirana
+    z bancnim ponudnikom; povracilo je simulirano.
+
+    Kapaciteta termina je odvisna od serviceType:
+    - court in individual: maxCapacity je 1, participantCount je 1. Ena aktivna rezervacija
+      zasede cel termin.
+    - group_training: maxCapacity je N (vsaj 1). Vsota participantCount vseh aktivnih
+      rezervacij termina ne sme preseci maxCapacity. Aktivna rezervacija ni cancelled.
+
+    Identiteta userId oziroma ownerId prihaja iz JWT in ne iz telesa zahtev.
+    Tudi izbris storitve je mehak (DELETE /api/services/{id}): zgodovina terminov in
+    rezervacij se ohrani.
+    Fizicni izbris rezervacije ni dovoljen: POST /api/bookings/{id}/cancellation izvede
+    mehki preklic in ohrani zgodovino.
+
+    **Stanje izvedbe (verzija 0.5.0).** Izvedene so vse koncne tocke te pogodbe: avtentikacija, objekti,
+    storitve, termini, rezervacije (ustvarjanje, preklic, evidenca placila), ocene in upravljanje
+    uporabnikov (/api/admin/users, samo admin).
+
+    **Rezervacije: kdo sme kaj.** Rezervira athlete ali owner (admin ne, lastnik ne lastne storitve).
+    Rezervacijo vidita ustvarjalec in upravitelj storitve (lastnik storitve ali admin); za vse druge
+    ne obstaja (404). Placilo evidentira samo lastnik storitve (ustvarjalec in admin dobita 403).
+    Preklic: ustvarjalec do 24 ur pred zacetkom (sicer 409); lastnik storitve ali admin kadarkoli, a z
+    obveznim razlogom (admin pomaga pri resevanju sporov). Ocena je dovoljena po zakljucenem terminu
+    nepreklicane rezervacije (sicer 403). Ob uspesni rezervaciji streznik poslje potrditev po e-posti;
+    napaka pri posiljanju rezervacije ne razveljavi.
+
+    **Avtentikacija.** Prijava vrne JWT (HS256), ki ga odjemalec posilja v glavi
+    `Authorization: Bearer`. Zeton velja `expiresIn` sekund; racun, ki ga admin deaktivira, izgubi
+    dostop takoj. Branje ponudbe (GET objektov, storitev, terminov in ocen) je javno, vse spreminjanje
+    zahteva zeton. Spletni vmesnik uporablja isti zeton v piskotku HttpOnly + SameSite=Lax; API
+    piskotka ne sprejme.
+
+    **Vloge in lastnistvo.** Objekte, storitve in termine ustvarja samo vloga owner (ownerId je vedno
+    prijavljeni uporabnik). Urejata jih samo lastnik, brisejo jih lastnik ali admin (moderiranje).
+    Poskus spremembe tujega vira vrne 403 (ne 404): ponudba je javna, zato obstoja vira ne skrivamo.
+    404 je rezerviran za vire, ki jih uporabnik ne sme videti (npr. tuje rezervacije).
+servers:
+  - url: http://localhost:8000
+    description: Lokalni API; vrata uskladita z dejansko konfiguracijo
+
+tags:
+  - name: Auth
+    description: Registracija, prijava in profil prijavljenega uporabnika (entiteta USER)
+  - name: Venues
+    description: Fizicna igrisca in dvorane (entiteta VENUE)
+  - name: Services
+    description: Sportne storitve (entiteta SERVICE)
+  - name: TimeSlots
+    description: Razpolozljivi termini storitve (entiteta TIME_SLOT)
+  - name: Bookings
+    description: Rezervacije terminov (entiteta BOOKING)
+  - name: Reviews
+    description: Ocene in mnenja o storitvah (entiteta REVIEW)
+  - name: Admin
+    description: Upravljanje uporabnikov (samo vloga admin)
+
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      summary: Preveri delovanje API-ja
+      security: []
+      responses:
+        '200':
+          description: API deluje
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/auth/register:
+    post:
+      tags: [Auth]
+      operationId: registerUser
+      summary: Samoregistracija sportnika ali lastnika
+      description: |
+        Ustvari nov racun. Dovoljeni vlogi sta samo athlete in owner; vloge admin
+        ni mogoce pridobiti s samoregistracijo (422). Geslo se shrani samo kot bcrypt
+        zgostitev. Ce e-posta ze obstaja, API vrne 409.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RegisterInput'}
+            example:
+              fullName: Ana Novak
+              email: ana@example.com
+              phone: '+38640123456'
+              password: VarnoGeslo123  # pragma: allowlist secret
+              role: athlete
+      responses:
+        '201':
+          description: Racun je ustvarjen
+          headers:
+            Location:
+              required: true
+              description: Pot do profila ustvarjenega uporabnika
+              schema:
+                type: string
+                example: /api/users/me
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/auth/login:
+    post:
+      tags: [Auth]
+      operationId: loginUser
+      summary: Prijava z e-posto in geslom
+      description: |
+        Vrne JWT, ki ga odjemalec posilja v glavi Authorization: Bearer.
+        Pri napacni e-posti ali geslu API vrne enak 401, da ne razkrije,
+        ali racun obstaja, ce omejitev poskusov se ni presezena.
+        Prijava je omejena na 10 neuspesnih oziroma trenutno rezerviranih
+        poskusov na minuto na e-postni naslov in 30 vseh poskusov na minuto
+        na IP-naslov. Uspesna prijava sprosti svoj rezervirani poskus
+        v omejitvi racuna.
+        Omejitvi sta skupni za spletno prijavo in REST API.
+        Ob prekoracitvi API vrne 429 z glavo Retry-After.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LoginInput'}
+            example:
+              email: ana@example.com
+              password: VarnoGeslo123  # pragma: allowlist secret
+      responses:
+        '200':
+          description: Uspesna prijava
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AuthToken'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '429':
+          description: Prevec poskusov prijave
+          headers:
+            Retry-After:
+              description: Stevilo sekund do naslednjega dovoljenega poskusa
+              required: true
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/users/me:
+    get:
+      tags: [Auth]
+      operationId: getCurrentUser
+      summary: Vrne profil prijavljenega uporabnika
+      description: Uporabnik je dolocen iz JWT; passwordHash se nikoli ne vrne.
+      responses:
+        '200':
+          description: Profil prijavljenega uporabnika
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/venues:
+    get:
+      tags: [Venues]
+      operationId: listVenues
+      summary: Vrne objekte (igrisca in dvorane)
+      description: |
+        Izbrisani objekti (mehki izbris) niso vkljuceni. Filter mine=true vrne samo
+        objekte prijavljenega lastnika in zahteva veljaven zeton (sicer 401).
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Mine'
+      responses:
+        '200':
+          description: Seznam objektov
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/Venue'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    post:
+      tags: [Venues]
+      operationId: createVenue
+      summary: Lastnik ustvari objekt (igrisce ali dvorano)
+      description: ownerId se doloci iz prijavljenega uporabnika, ne iz telesa zahteve.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/VenueInput'}
+            example:
+              name: Dvorana Center
+              location: Ljubljana, Sportna ulica 5
+      responses:
+        '201':
+          description: Objekt je ustvarjen
+          headers:
+            Location:
+              required: true
+              description: Pot do ustvarjenega objekta
+              schema:
+                type: string
+                example: /api/venues/1
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Venue'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/venues/{id}:
+    parameters:
+      - $ref: '#/components/parameters/VenueId'
+    get:
+      tags: [Venues]
+      operationId: getVenue
+      summary: Vrne en objekt
+      security: []
+      responses:
+        '200':
+          description: Objekt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Venue'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    put:
+      tags: [Venues]
+      operationId: replaceVenue
+      summary: Lastnik posodobi objekt
+      description: |
+        Dovoljeno samo lastniku objekta. id in ownerId ostaneta nespremenjena.
+        Sprememba location se odrazi pri vseh storitvah objekta.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/VenueInput'}
+      responses:
+        '200':
+          description: Posodobljen objekt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Venue'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    delete:
+      tags: [Venues]
+      operationId: deleteVenue
+      summary: Lastnik izbrise objekt (mehki izbris)
+      description: |
+        Dovoljeno lastniku objekta ali adminu. Ce ima objekt se kaksno neizbrisano storitev,
+        API vrne 409 Conflict in izbris ni izveden; lastnik mora najprej izbrisati storitve.
+        Izbris je mehak (nastavi se deletedAt), da ostane zgodovina storitev in
+        rezervacij. Izbrisan objekt ni vec v seznamu, GET, PUT in DELETE nanj vrnejo 404.
+      responses:
+        '204':
+          description: Izbrisano (brez telesa odgovora)
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/venues/{id}/time-slots:
+    parameters:
+      - $ref: '#/components/parameters/VenueId'
+    get:
+      tags: [TimeSlots]
+      operationId: listVenueTimeSlots
+      summary: Vrne termine vseh storitev v objektu
+      description: |
+        Prikaz zasedenosti celega objekta: termini vseh neizbrisanih storitev tega
+        objekta, urejeni po startTime narascajoce. Posamezen termin pove svoj serviceId.
+        Filter from in to deluje enako kot pri terminih ene storitve; ce je from po to,
+        API vrne 400.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+      responses:
+        '200':
+          description: Stran terminov objekta
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TimeSlotPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/services:
+    get:
+      tags: [Services]
+      operationId: listServices
+      summary: Vrne ostranjen seznam sportnih storitev
+      description: |
+        Neobvezni filtri se kombinirajo z logicnim IN:
+        - sport: samo storitve izbranega sporta.
+        - serviceType: samo izbrani tip (court, group_training, individual).
+        - location: besedilo, ki ga vsebuje naslov objekta (location), brez locevanja
+          velikih in malih crk.
+        - minPrice in maxPrice: razpon pricePerSlot (vkljucno). Ce je minPrice vecji
+          od maxPrice, API vrne 400.
+        - mine=true: samo storitve prijavljenega lastnika (zahteva zeton, sicer 401).
+        Izbrisane storitve (mehki izbris) niso vkljucene.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Sport'
+        - $ref: '#/components/parameters/ServiceTypeFilter'
+        - $ref: '#/components/parameters/Location'
+        - $ref: '#/components/parameters/MinPrice'
+        - $ref: '#/components/parameters/MaxPrice'
+        - $ref: '#/components/parameters/Mine'
+      responses:
+        '200':
+          description: Stran storitev
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ServicePage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    post:
+      tags: [Services]
+      operationId: createService
+      summary: Lastnik ustvari sportno storitev
+      description: |
+        ownerId se doloci iz prijavljenega uporabnika, ne iz telesa zahteve.
+        venueId mora kazati na objekt, katerega lastnik je prijavljeni uporabnik (sicer 422).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ServiceInput'}
+            example:
+              title: Odbojka v dvorani Center
+              serviceType: court
+              sport: odbojka
+              venueId: 1
+              pricePerSlot: 25.00
+              maxCapacity: 1
+              description: Najem igrisca za odbojko
+      responses:
+        '201':
+          description: Storitev je ustvarjena
+          headers:
+            Location:
+              required: true
+              description: Pot do ustvarjene storitve
+              schema:
+                type: string
+                example: /api/services/1
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Service'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/services/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ServiceId'
+    get:
+      tags: [Services]
+      operationId: getService
+      summary: Vrne eno sportno storitev
+      security: []
+      responses:
+        '200':
+          description: Storitev
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Service'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    put:
+      tags: [Services]
+      operationId: replaceService
+      summary: Lastnik posodobi sportno storitev
+      description: |
+        Zamenja vsa uredljiva polja. id in ownerId ostaneta nespremenjena.
+        venueId mora kazati na objekt istega lastnika (sicer 422). Ce se venueId
+        spremeni, se termini storitve preverijo glede prekrivanja v novem objektu
+        in ob prekrivanju API vrne 409 Conflict brez spremembe.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ServiceInput'}
+      responses:
+        '200':
+          description: Posodobljena storitev
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Service'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    delete:
+      tags: [Services]
+      operationId: deleteService
+      summary: Lastnik izbrise sportno storitev (mehki izbris)
+      description: |
+        Izbris je dovoljen samo lastniku storitve. Ce za katerikoli termin storitve
+        obstaja vsaj ena aktivna rezervacija (bookingStatus razlicen od cancelled),
+        API vrne 409 Conflict in izbris ni izveden. Lastnik mora najprej preklicati
+        rezervacije (POST /api/bookings/{id}/cancellation).
+
+        Izbris je mehak: storitev se oznaci kot izbrisana, termini in rezervacije
+        (tudi preklicane) ostanejo v zgodovini. Izbrisana storitev ni vec v seznamu,
+        GET, PUT in DELETE nanjo vrnejo 404 (zato je ponovljen DELETE 404), za njene
+        termine pa ni mogoce ustvariti novih rezervacij (422 pri timeSlotId).
+        Obstojece rezervacije ostanejo berljive prek /api/bookings.
+      responses:
+        '204':
+          description: Izbrisano (brez telesa odgovora)
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/services/{serviceId}/time-slots:
+    parameters:
+      - $ref: '#/components/parameters/ServiceIdNested'
+    get:
+      tags: [TimeSlots]
+      operationId: listServiceTimeSlots
+      summary: Vrne termine izbrane sportne storitve
+      description: |
+        Bralni endpoint za izbiro timeSlotId pri rezervaciji.
+        Filter from in to (datum) vrne termine, ki se zacnejo od vkljucno from
+        do vkljucno vsega dne to. Ce je from po to, API vrne 400.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+      responses:
+        '200':
+          description: Stran terminov storitve, urejenih po startTime narascajoce
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TimeSlotPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    post:
+      tags: [TimeSlots]
+      operationId: createTimeSlot
+      summary: Lastnik doda termin svoji storitvi
+      description: |
+        Dovoljeno samo lastniku storitve. startTime mora biti strogo pred endTime (422).
+        Termin se ne sme casovno prekrivati z nobenim drugim terminom katerekoli
+        neizbrisane storitve v istem objektu (venueId); sicer API vrne 409 Conflict.
+        Prekrivanje: novi.startTime < obstojeci.endTime in novi.endTime > obstojeci.startTime;
+        zaporedna termina (konec = zacetek) sta dovoljena. Za izbrisano storitev API vrne 404.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TimeSlotInput'}
+            example:
+              startTime: '2026-12-01T18:00:00Z'
+              endTime: '2026-12-01T19:00:00Z'
+      responses:
+        '201':
+          description: Termin je ustvarjen
+          headers:
+            Location:
+              required: true
+              description: Pot do ustvarjenega termina
+              schema:
+                type: string
+                example: /api/time-slots/7
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TimeSlot'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/time-slots/{id}:
+    parameters:
+      - $ref: '#/components/parameters/TimeSlotId'
+    delete:
+      tags: [TimeSlots]
+      operationId: deleteTimeSlot
+      summary: Lastnik izbrise termin
+      description: |
+        Dovoljeno lastniku pripadajoce storitve ali adminu. Ce na termin obstaja vsaj ena
+        aktivna rezervacija (bookingStatus razlicen od cancelled), API vrne 409 Conflict
+        in izbris ni izveden; lastnik mora najprej preklicati rezervacije.
+        Termin brez aktivnih rezervacij se izbrise. Ce ima termin samo preklicane rezervacije,
+        API vrne 409 Conflict z razlago: rezervacij se fizicno ne brise, zato termin ostane v
+        evidenci (zgodovina).
+      responses:
+        '204':
+          description: Izbrisano (brez telesa odgovora)
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/services/{serviceId}/reviews:
+    parameters:
+      - $ref: '#/components/parameters/ServiceIdNested'
+    get:
+      tags: [Reviews]
+      operationId: listServiceReviews
+      summary: Vrne ocene izbrane storitve
+      description: Javno berljivo, urejeno po createdAt padajoce (najnovejse prve).
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Stran ocen storitve
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReviewPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    post:
+      tags: [Reviews]
+      operationId: createReview
+      summary: Sportnik odda oceno za obiskano storitev
+      description: |
+        userId je iz JWT. Ocena je dovoljena le, ce ima uporabnik za to storitev
+        veljavno (nepreklicano) rezervacijo, katere termin se je ze zakljucil
+        (timeSlot.endTime < zdaj); sicer API vrne 403 Forbidden. rating je celo
+        stevilo od 1 do 5 (422).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReviewInput'}
+            example:
+              rating: 5
+              comment: Odlicno igrisce, prijazno osebje.
+      responses:
+        '201':
+          description: Ocena je oddana
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Review'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/services/{serviceId}/bookings:
+    parameters:
+      - $ref: '#/components/parameters/ServiceIdNested'
+    get:
+      tags: [Bookings]
+      operationId: listServiceBookings
+      summary: Lastnik pregleda rezervacije svoje storitve
+      description: Dostop ima lastnik izbrane storitve ali admin; druge rezervacije niso razkrite (403).
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Stran rezervacij te storitve
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BookingPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/bookings:
+    get:
+      tags: [Bookings]
+      operationId: listBookings
+      summary: Vrne ostranjen seznam rezervacij prijavljenega uporabnika
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Stran svojih rezervacij
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BookingPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    post:
+      tags: [Bookings]
+      operationId: createBooking
+      summary: Rezervira obstojeci termin
+      description: |
+        Uporabnik je dolocen iz JWT. Lastnik storitve ne more rezervirati lastne storitve (403).
+        Ce timeSlotId ne obstaja, API vrne 422 (neveljaven
+        podatek v telesu, ne manjkajoc vir v poti). Ena rezervacija je za en timeSlotId in
+        participantCount oseb. Pri serviceType court in individual mora biti
+        participantCount 1, sicer 422; ena aktivna rezervacija zasede cel termin.
+        Pri group_training vsota participantCount aktivnih rezervacij termina skupaj
+        s to ne sme preseci maxCapacity. Ce je termin nedosegljiv ali je kapaciteta
+        presezena, API vrne 409 Conflict. 409 vrne tudi, ce ima isti uporabnik za ta
+        termin ze aktivno (nepreklicano) rezervacijo.
+        Streznik nastavi bookedAt in paymentStatus=pending. bookingStatus je odvisen od paymentMethod:
+        - invoice: bookingStatus=pending_payment. Lastnik rocno zabelezi prejem racuna
+          ter prejeto placilo. Ce 48 ur od bookedAt ni zabelezenega prejema racuna,
+          sledi samodejni preklic; sicer je rok za placilo 24 ur od invoiceReceivedAt.
+        - on_site_cash ali on_site_card: bookingStatus=confirmed takoj. Placilo se
+          opravi na lokaciji, lastnik ga kasneje zabelezi (PATCH). Samodejnega preklica ni.
+        Kontrolo kapacitete in ustvarjanje rezervacije je treba izvesti atomarno.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BookingInput'}
+            example:
+              timeSlotId: 7
+              participantCount: 4
+              paymentMethod: on_site_card
+      responses:
+        '201':
+          description: Rezervacija je ustvarjena
+          headers:
+            Location:
+              required: true
+              description: Pot do rezervacije
+              schema:
+                type: string
+                example: /api/bookings/12
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Booking'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/bookings/{id}:
+    parameters:
+      - $ref: '#/components/parameters/BookingId'
+    get:
+      tags: [Bookings]
+      operationId: getBooking
+      summary: Uporabnik ali lastnik storitve prebere dovoljeno rezervacijo
+      responses:
+        '200':
+          description: Rezervacija
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Booking'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+      description: |
+        Dostop ima ustvarjalec rezervacije ali lastnik pripadajoce storitve.
+        Za vsakogar drugega rezervacija ne obstaja: API vrne 404, da ne razkrije obstoja.
+    patch:
+      tags: [Bookings]
+      operationId: recordBookingPayment
+      summary: Lastnik evidentira prejem racuna in/ali spremembo stanja placila
+      description: |
+        To NI prestavljanje rezervacije. Izvesti sme samo lastnik pripadajoce storitve.
+        Ustvarjalec rezervacije jo sme videti, a ne spreminjati: dobi 403. Uporabnik, ki
+        rezervacije ne sme niti videti, dobi 404.
+        invoiceReceivedAt je cas dejanskega prejema racuna, ki ga lastnik rocno evidentira;
+        API prejema racuna ne preveri pri zunanjem ponudniku.
+        Pri paymentMethod=invoice streznik ob paymentStatus=paid nastavi bookingStatus=confirmed.
+        Pri on_site_cash in on_site_card je rezervacija ze confirmed, paid samo zabelezi placilo.
+        invoiceReceivedAt je dovoljen samo pri paymentMethod=invoice, sicer 422.
+        Refunded je samo simulirano povracilo, brez izvedbe bancne transakcije.
+        Nedovoljene spremembe stanja, npr. potrditev ze preklicane rezervacije,
+        povzrocijo 409 Conflict. timeSlotId in participantCount se ne spreminjata.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/BookingPaymentUpdate'}
+            example:
+              paymentStatus: paid
+      responses:
+        '200':
+          description: Posodobljeno stanje rezervacije
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Booking'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /api/bookings/{id}/cancellation:
+    parameters:
+      - $ref: '#/components/parameters/BookingId'
+    post:
+      tags: [Bookings]
+      operationId: cancelBooking
+      summary: Uporabnik ali lastnik storitve preklice rezervacijo (mehki preklic)
+      description: |
+        Rezervacije ni mogoce prestaviti, samo preklicati. Streznik nastavi
+        bookingStatus=cancelled, rezervacija ostane v zgodovini. Telo zahteve je neobvezno.
+
+        Kdo preklice (doloci streznik iz JWT, zapise se v cancelledBy):
+        - uporabnik, ki je rezervacijo ustvaril (cancelledBy=user): preklic je dovoljen
+          samo, ce je do zacetka termina (timeSlot.startTime) ostalo vsaj 24 ur.
+          Sicer API vrne 409 Conflict, razlog pa je naveden v polju detail.
+        - lastnik pripadajoce storitve (cancelledBy=owner): preklic je mozen kadarkoli
+          zaradi izrednih razlogov (poskodba lokacije, vreme) in 24-urno pravilo ne velja.
+          Razlog (reason) je za lastnika obvezen, sicer 422.
+        Obvescanje uporabnika o preklicu, ki ga izvede lastnik, se ni del te pogodbe in
+        se doda kasneje.
+
+        Uporabnik, ki rezervacije ne sme videti (ni ustvarjalec in ni lastnik storitve),
+        dobi 404, zato odgovora 403 ni.
+
+        Ponovljen preklic ze preklicane rezervacije je idempotenten in znova vrne 200.
+        Vsak drug preklic, ki ga poslovna pravila ne dovoljujejo, vrne 409 Conflict.
+        Vrnjeno placilo se samo simulira in ga lastnik evidentira loceno (PATCH).
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CancellationInput'}
+            example:
+              reason: Igrisce je zaprto zaradi poskodbe tal.
+      responses:
+        '200':
+          description: Rezervacija je preklicana (ali je bila ze prej preklicana)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Booking'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/ValidationError'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/admin/users:
+    get:
+      tags: [Admin]
+      operationId: listUsers
+      summary: Admin pregleda vse uporabnike
+      description: Samo vloga admin (sicer 403). Geslo ali zgostitev se nikoli ne vrne.
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Stran uporabnikov
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UserPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /api/admin/users/{userId}/deactivation:
+    parameters:
+      - name: userId
+        in: path
+        required: true
+        schema: {type: integer, minimum: 1}
+    post:
+      tags: [Admin]
+      operationId: deactivateUser
+      summary: Admin deaktivira racun
+      description: |
+        Samo vloga admin (sicer 403). Deaktiviran uporabnik se ne more prijaviti, obstojeci zeton
+        preneha veljati takoj. Lastnega racuna ni mogoce deaktivirati (409).
+      responses:
+        '200':
+          description: Deaktiviran uporabnik
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    delete:
+      tags: [Admin]
+      operationId: reactivateUser
+      summary: Admin znova aktivira racun
+      description: Samo vloga admin (sicer 403).
+      responses:
+        '200':
+          description: Aktiviran uporabnik
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Prijavljen uporabnik, identiteta iz zetona
+
+  parameters:
+    ServiceId:
+      name: id
+      in: path
+      required: true
+      schema: {type: integer, minimum: 1}
+    ServiceIdNested:
+      name: serviceId
+      in: path
+      required: true
+      schema: {type: integer, minimum: 1}
+    BookingId:
+      name: id
+      in: path
+      required: true
+      schema: {type: integer, minimum: 1}
+    VenueId:
+      name: id
+      in: path
+      required: true
+      schema: {type: integer, minimum: 1}
+    TimeSlotId:
+      name: id
+      in: path
+      required: true
+      schema: {type: integer, minimum: 1}
+    ServiceTypeFilter:
+      name: serviceType
+      in: query
+      description: Vrne samo storitve tega tipa.
+      schema: {$ref: '#/components/schemas/ServiceType'}
+    Location:
+      name: location
+      in: query
+      description: Vrne storitve, katerih objekt ima v naslovu to besedilo (brez locevanja velikosti crk).
+      schema: {type: string, minLength: 1, maxLength: 250}
+    MinPrice:
+      name: minPrice
+      in: query
+      description: Najnizja pricePerSlot (vkljucno).
+      schema: {$ref: '#/components/schemas/Money'}
+    MaxPrice:
+      name: maxPrice
+      in: query
+      description: Najvisja pricePerSlot (vkljucno).
+      schema: {$ref: '#/components/schemas/Money'}
+    Mine:
+      name: mine
+      in: query
+      description: Ce je true, vrne samo vire prijavljenega lastnika; zahteva zeton (sicer 401).
+      schema: {type: boolean, default: false}
+    Page:
+      name: page
+      in: query
+      description: Stevilka strani, prva stran je 1.
+      schema: {type: integer, minimum: 1, default: 1}
+    PageSize:
+      name: pageSize
+      in: query
+      description: Stevilo zapisov na strani.
+      schema: {type: integer, minimum: 1, maximum: 100, default: 20}
+    Sport:
+      name: sport
+      in: query
+      description: Vrne samo storitve tega sporta.
+      schema: {type: string, minLength: 1, maxLength: 60}
+    From:
+      name: from
+      in: query
+      description: Zacetni datum (vkljucno), npr. 2026-11-03.
+      schema: {type: string, format: date}
+    To:
+      name: to
+      in: query
+      description: Koncni datum (vkljucno ves dan), npr. 2026-11-10.
+      schema: {type: string, format: date}
+
+  schemas:
+    PageInfo:
+      type: object
+      description: Skupna polja vsake ostranjene strani
+      required: [page, pageSize, totalItems, totalPages]
+      properties:
+        page: {type: integer, minimum: 1}
+        pageSize: {type: integer, minimum: 1, maximum: 100}
+        totalItems: {type: integer, minimum: 0}
+        totalPages: {type: integer, minimum: 0}
+
+    ServicePage:
+      allOf:
+        - $ref: '#/components/schemas/PageInfo'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/Service'}
+
+    TimeSlotPage:
+      allOf:
+        - $ref: '#/components/schemas/PageInfo'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/TimeSlot'}
+
+    BookingPage:
+      allOf:
+        - $ref: '#/components/schemas/PageInfo'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/Booking'}
+
+    UserPage:
+      allOf:
+        - $ref: '#/components/schemas/PageInfo'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/User'}
+
+    ReviewPage:
+      allOf:
+        - $ref: '#/components/schemas/PageInfo'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/Review'}
+
+    ServiceType:
+      type: string
+      enum: [court, group_training, individual]
+      description: court = najem igrisca ali dvorane, group_training = skupinska vadba, individual = individualna vadba.
+
+    PaymentMethod:
+      type: string
+      enum: [on_site_cash, on_site_card, invoice]
+      description: Placilo na mestu z gotovino, placilo na mestu s kartico ali placilo po racunu.
+
+    CancellationInput:
+      type: object
+      description: Neobvezno telo preklica. Za preklic, ki ga izvede lastnik, je reason obvezen.
+      additionalProperties: false
+      properties:
+        reason: {type: string, minLength: 1, maxLength: 500}
+
+    RegisterInput:
+      type: object
+      description: Vhodni DTO za samoregistracijo; vloge admin ni mogoce izbrati.
+      additionalProperties: false
+      required: [fullName, email, password, role]
+      properties:
+        fullName: {type: string, minLength: 1, maxLength: 120}
+        email: {type: string, format: email, maxLength: 254}
+        phone: {type: string, maxLength: 30}
+        password: {type: string, format: password, minLength: 8, maxLength: 128, writeOnly: true}
+        role: {type: string, enum: [athlete, owner]}
+
+    LoginInput:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email: {type: string, format: email}
+        password: {type: string, format: password, writeOnly: true}
+
+    AuthToken:
+      type: object
+      description: Odgovor ob uspesni prijavi
+      additionalProperties: false
+      required: [accessToken, tokenType, expiresIn]
+      properties:
+        accessToken: {type: string, description: JWT}
+        tokenType: {type: string, enum: [Bearer]}
+        expiresIn: {type: integer, minimum: 1, description: Veljavnost zetona v sekundah.}
+
+    User:
+      type: object
+      description: Izhodni DTO entitete USER; brez gesla ali zgostitve
+      additionalProperties: false
+      required: [id, fullName, email, role, createdAt]
+      properties:
+        id: {type: integer, minimum: 1, readOnly: true}
+        fullName: {type: string}
+        email: {type: string, format: email}
+        phone: {type: string}
+        role: {type: string, enum: [guest, athlete, owner, admin]}
+        isActive: {type: boolean, readOnly: true, description: Deaktiviran racun se ne more prijaviti in njegov zeton ne velja vec.}
+        createdAt: {type: string, format: date-time, readOnly: true}
+
+    TimeSlotInput:
+      type: object
+      description: Vhodni DTO za nov termin; startTime mora biti strogo pred endTime.
+      additionalProperties: false
+      required: [startTime, endTime]
+      properties:
+        startTime: {type: string, format: date-time}
+        endTime: {type: string, format: date-time}
+
+    ReviewInput:
+      type: object
+      description: Vhodni DTO za oceno; userId iz JWT.
+      additionalProperties: false
+      required: [rating]
+      properties:
+        rating: {type: integer, minimum: 1, maximum: 5}
+        comment: {type: string, maxLength: 2000}
+
+    Review:
+      type: object
+      description: Izhodni DTO entitete REVIEW
+      additionalProperties: false
+      required: [id, userId, serviceId, rating, createdAt]
+      properties:
+        id: {type: integer, minimum: 1, readOnly: true}
+        userId: {type: integer, minimum: 1, readOnly: true}
+        serviceId: {type: integer, minimum: 1, readOnly: true}
+        author: {type: string, readOnly: true, description: Ime avtorja ocene.}
+        rating: {type: integer, minimum: 1, maximum: 5}
+        comment: {type: string}
+        createdAt: {type: string, format: date-time, readOnly: true}
+
+    Money:
+      type: number
+      multipleOf: 0.01
+      minimum: 0
+      description: Znesek v EUR z najvec 2 decimalkama (v bazi DECIMAL(10,2), ne float).
+
+    VenueInput:
+      type: object
+      description: Vhodni DTO za ustvarjanje in PUT objekta; ownerId iz zetona (polja v telesu ni, sicer 422).
+      additionalProperties: false
+      required: [name, location]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 120}
+        location: {type: string, minLength: 1, maxLength: 250}
+
+    Venue:
+      type: object
+      description: Izhodni DTO entitete VENUE
+      additionalProperties: false
+      required: [id, ownerId, name, location]
+      properties:
+        id: {type: integer, minimum: 1, readOnly: true}
+        ownerId: {type: integer, minimum: 1, readOnly: true}
+        name: {type: string}
+        location: {type: string}
+
+    ServiceInput:
+      type: object
+      description: |
+        Vhodni DTO za ustvarjanje in PUT storitve; ownerId iz zetona (polja v telesu ni, sicer 422).
+        venueId mora biti objekt prijavljenega lastnika (sicer 422).
+        maxCapacity mora biti 1 za serviceType court in individual (sicer 422);
+        za group_training je lahko poljubno celo stevilo od 1 naprej.
+      additionalProperties: false
+      required: [title, serviceType, sport, venueId, pricePerSlot, maxCapacity]
+      properties:
+        title: {type: string, minLength: 1, maxLength: 120}
+        serviceType: {$ref: '#/components/schemas/ServiceType'}
+        sport: {type: string, minLength: 1, maxLength: 60}
+        venueId: {type: integer, minimum: 1}
+        pricePerSlot: {$ref: '#/components/schemas/Money'}
+        maxCapacity: {type: integer, minimum: 1}
+        description: {type: string, maxLength: 2000}
+
+    Service:
+      type: object
+      description: Izhodni DTO entitete SERVICE
+      additionalProperties: false
+      required: [id, ownerId, title, serviceType, sport, venueId, location, pricePerSlot, maxCapacity]
+      properties:
+        id: {type: integer, minimum: 1, readOnly: true}
+        ownerId: {type: integer, minimum: 1, readOnly: true}
+        title: {type: string}
+        serviceType: {$ref: '#/components/schemas/ServiceType'}
+        sport: {type: string}
+        venueId: {type: integer, minimum: 1}
+        venueName: {type: string, readOnly: true, description: Naziv objekta (VENUE.name).}
+        location: {type: string, readOnly: true, description: Naslov objekta (VENUE.location).}
+        pricePerSlot: {$ref: '#/components/schemas/Money'}
+        maxCapacity: {type: integer, minimum: 1}
+        description: {type: string}
+        averageRating:
+          type: number
+          readOnly: true
+          minimum: 1
+          maximum: 5
+          description: Povprecna ocena na eno decimalko; polja ni, dokler ni ocen.
+        reviewCount: {type: integer, minimum: 0, readOnly: true}
+
+    TimeSlot:
+      type: object
+      description: Izhodni DTO entitete TIME_SLOT; casi v ISO 8601
+      additionalProperties: false
+      required: [id, serviceId, startTime, endTime]
+      properties:
+        id: {type: integer, minimum: 1}
+        serviceId: {type: integer, minimum: 1}
+        startTime: {type: string, format: date-time}
+        endTime: {type: string, format: date-time}
+        availableSpots:
+          type: integer
+          minimum: 0
+          readOnly: true
+          description: maxCapacity minus vsota participantCount aktivnih rezervacij termina.
+
+    BookingInput:
+      type: object
+      description: Vhodni DTO za novo rezervacijo; userId iz JWT, ni posodabljanja termina
+      additionalProperties: false
+      required:
+        - timeSlotId
+        - participantCount
+        - paymentMethod
+      properties:
+        timeSlotId: {type: integer, minimum: 1}
+        participantCount:
+          type: integer
+          minimum: 1
+          description: |
+            Stevilo rezerviranih mest. Za court in individual mora biti 1.
+            Za group_training je najvec maxCapacity minus ze zasedena mesta termina.
+        paymentMethod: {$ref: '#/components/schemas/PaymentMethod'}
+    BookingPaymentUpdate:
+      type: object
+      description: Omejena posodobitev, dovoljena samo lastniku storitve. Termin in stevilo oseb sta
+        nespremenljiva.
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        invoiceReceivedAt:
+          type: string
+          format: date-time
+          description: Cas prejema racuna pri uporabniku; rocno ga evidentira lastnik.
+        paymentStatus:
+          type: string
+          enum: [paid, refunded]
+          description: Lastnik potrdi placilo ali simulirano povracilo. Prehod preveri streznik.
+
+    Booking:
+      type: object
+      description: Izhodni DTO; rezervacija ostane v zgodovini tudi po preklicu
+      additionalProperties: false
+      required:
+        - id
+        - userId
+        - timeSlotId
+        - participantCount
+        - paymentMethod
+        - paymentStatus
+        - bookingStatus
+        - bookedAt
+      properties:
+        id: {type: integer, minimum: 1, readOnly: true}
+        userId: {type: integer, minimum: 1, readOnly: true}
+        timeSlotId: {type: integer, minimum: 1}
+        participantCount:
+          type: integer
+          minimum: 1
+          description: Stevilo rezerviranih udelezencev
+        paymentMethod: {$ref: '#/components/schemas/PaymentMethod'}
+        paymentStatus:
+          type: string
+          readOnly: true
+          enum: [pending, paid, refunded]
+          description: Zabelezi lastnik, ne odjemalec, ki ustvarja rezervacijo.
+        bookingStatus:
+          type: string
+          readOnly: true
+          enum: [pending_payment, confirmed, cancelled]
+          description: Status rezervacije, ki ga glede na placilo in preklic upravlja streznik.
+        bookedAt: {type: string, format: date-time, readOnly: true}
+        cancelledBy:
+          type: string
+          readOnly: true
+          enum: [user, owner]
+          description: Kdo je rezervacijo preklical; prisoten samo pri preklicanih rezervacijah.
+        cancellationReason:
+          type: string
+          readOnly: true
+          description: Razlog preklica, ce je naveden (za lastnika obvezen).
+        invoiceReceivedAt:
+          type: string
+          format: date-time
+          readOnly: true
+          description: Lastnik rocno zabelezi trenutek, ko je uporabnik prejel racun.
+        timeSlot:
+          description: Opcijski prikaz termina za potrebe odjemalca
+          readOnly: true
+          allOf:
+            - $ref: '#/components/schemas/TimeSlot'
+
+    ProblemDetails:
+      type: object
+      description: RFC 9457 (razsiritev errors je za validacijo po poljih)
+      required: [type, title, status]
+      properties:
+        type: {type: string, format: uri-reference, default: 'about:blank'}
+        title: {type: string}
+        status: {type: integer, minimum: 400, maximum: 599}
+        detail: {type: string}
+        instance: {type: string, format: uri-reference}
+        errors:
+          type: object
+          additionalProperties:
+            type: array
+            items: {type: string}
+
+  responses:
+    BadRequest:
+      description: Napacna sintaksa zahteve ali parametra (400)
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/ProblemDetails'}
+    ValidationError:
+      description: Podatki niso veljavni (422)
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/ProblemDetails'}
+          example:
+            type: 'about:blank'
+            title: Validation failed
+            status: 422
+            errors:
+              maxCapacity: [Vrednost mora biti vsaj 1.]
+    Unauthorized:
+      description: Manjka veljaven zeton (401)
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/ProblemDetails'}
+    Forbidden:
+      description: Uporabnik nima potrebnih dovoljenj (403)
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/ProblemDetails'}
+    NotFound:
+      description: Vir ne obstaja (404)
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/ProblemDetails'}
+    Conflict:
+      description: Konflikt s poslovnim pravilom, npr. poln termin ali podvojena rezervacija (409)
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/ProblemDetails'}
+    InternalError:
+      description: Nepricakovana napaka brez sledi sklada (500)
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/ProblemDetails'}
+          example:
+            type: 'about:blank'
+            title: Internal Server Error
+            status: 500
+            detail: Prislo je do nepricakovane napake.
+
+security:
+  - bearerAuth: []
